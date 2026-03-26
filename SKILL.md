@@ -78,14 +78,31 @@ Q: Do you need to manage catalog metadata programmatically?
 
 Go to Cloudflare dashboard → R2 Object Storage → Manage R2 API tokens → Create API token.
 
-**Permissions needed** (select "Admin Read & Write" for the simplest setup):
-- R2 Data Catalog (Read & Write)
-- R2 Storage (Admin Read & Write)
-- R2 SQL (Read)
+**Permissions by product:**
 
-Scope the token to your specific bucket(s).
+| Permission | Level | What It Enables |
+|---|---|---|
+| **R2 Storage** | Admin Read & Write | Bucket creation, object read/write, PySpark/PyIceberg data access. **Admin Write is required even for read-only data access** (open beta limitation). |
+| **R2 Data Catalog** | Read & Write | Catalog management, namespace/table creation, maintenance config. Requires Admin Write on R2 Storage as well. |
+| **R2 SQL** | Read | Querying Iceberg tables via R2 SQL API and wrangler CLI. |
+| **Pipelines** | Read | List and inspect streams, sinks, and pipelines. |
+| **Pipelines** | Send | Send events to stream HTTP endpoints. Not needed if using Worker bindings. |
+| **Pipelines** | Edit | Create, update, and delete streams, sinks, and pipelines. |
 
-This single token is used for: Pipeline sink auth, R2 SQL queries, PySpark/PyIceberg catalog access, wrangler CLI operations, and R2 Data Catalog API calls.
+**Simplest setup (single token for everything):** Select Admin Read & Write for R2 Storage, Read & Write for R2 Data Catalog, Read for R2 SQL, and Edit + Send for Pipelines. Scope the token to your specific bucket(s).
+
+**Minimum permissions by use case:**
+
+| I want to... | Permissions needed |
+|---|---|
+| Only query existing tables with R2 SQL | R2 Storage (Admin Read & Write), R2 SQL (Read) |
+| Load data with PySpark/PyIceberg | R2 Storage (Admin Read & Write), R2 Data Catalog (Read & Write) |
+| Create and manage pipelines | R2 Storage (Admin Read & Write), R2 Data Catalog (Read & Write), Pipelines (Edit, Send) |
+| Full end-to-end (ingest + query) | All of the above + R2 SQL (Read) |
+
+> **Open beta limitation:** R2 Storage requires Admin Read & Write even for read-only operations like R2 SQL queries and PySpark reads. This may change in GA.
+
+This single token is used for: Pipeline sink auth, R2 SQL queries, PySpark/PyIceberg catalog access, wrangler CLI operations, R2 Data Catalog API calls, and GraphQL Analytics.
 
 ### Credential Placeholders Used Throughout This Document
 
