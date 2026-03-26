@@ -2,7 +2,7 @@
 
 Prescriptive instructions that teach AI coding agents how to build on Cloudflare's serverless data platform — **Pipelines** (streaming ingest), **R2 Data Catalog** (managed Iceberg catalog), and **R2 SQL** (distributed query engine).
 
-Give your LLM this skill and it will be able to provision infrastructure, create end-to-end data pipelines, load data, and write queries — correctly on the first attempt.
+Give your LLM this skill and it will be able to provision infrastructure, create end-to-end data pipelines, load data, and write queries.
 
 ## What's Covered
 
@@ -202,7 +202,3 @@ To use the Cloudflare data platform, you need:
 2. An R2 API token with appropriate permissions (see the skill for details)
 3. Node.js 16.17+ for wrangler CLI operations
 4. Python 3.8+ for PySpark or PyIceberg workflows
-
-## License
-
-MIT
