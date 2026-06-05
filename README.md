@@ -8,15 +8,17 @@ Give your LLM this skill and it will be able to provision infrastructure, create
 
 - Decision tree for choosing the right architecture
 - Infrastructure setup (R2 bucket, Data Catalog, compaction)
-- Streaming ingest with Pipelines (CLI, REST API, Worker bindings)
+- Streaming ingest with Pipelines (CLI, REST API, Worker bindings, Terraform)
+- Logpush integration (Pipelines as a native Logpush destination)
 - Batch data management with PySpark + Iceberg
 - Batch data management with PyIceberg
-- Querying with R2 SQL (REST API, Python, curl)
-- Full R2 SQL reference (163+ functions, 33 aggregates, complex types)
+- Querying with R2 SQL (JOINs, subqueries, window functions, JSON functions)
+- Full R2 SQL reference (173+ scalar functions, 33 aggregates, complex types)
 - Worker patterns for dashboards and collectors
-- Table maintenance and compaction
-- Observability and monitoring (GraphQL Analytics API)
-- End-to-end architecture patterns
+- Table maintenance and compaction (auto data file cleanup)
+- Observability and monitoring (Pipelines + R2 Data Catalog GraphQL Analytics)
+- End-to-end architecture patterns (including Cloudflare logs analytics)
+- Pricing for all three products
 - Critical gotchas that prevent common failures
 
 ## Installation

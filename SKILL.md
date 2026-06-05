@@ -7,7 +7,7 @@ description: Prescriptive instructions for building on Cloudflare's serverless d
 
 **Purpose:** Prescriptive instructions for an LLM to provision and build applications against Cloudflare's serverless data platform — Pipelines (streaming ingest), R2 Data Catalog (managed Iceberg catalog), and R2 SQL (distributed query engine). Follow these instructions exactly to get a working data pipeline on the first attempt.
 
-**Last verified:** March 2026. All products are in open beta.
+**Last verified:** June 2026. All products are in open beta. Pricing has been announced for all three products but billing is not yet enabled.
 
 ---
 
@@ -27,7 +27,8 @@ description: Prescriptive instructions for building on Cloudflare's serverless d
 12. [Table Maintenance and Compaction](#12-table-maintenance-and-compaction)
 13. [Observability and Monitoring](#13-observability-and-monitoring)
 14. [End-to-End Architecture Patterns](#14-end-to-end-architecture-patterns)
-15. [Critical Gotchas (Read Before Building)](#15-critical-gotchas-read-before-building)
+15. [Pricing](#15-pricing)
+16. [Critical Gotchas (Read Before Building)](#16-critical-gotchas-read-before-building)
 
 ---
 
@@ -41,11 +42,14 @@ Q: Do you need to stream events in real-time?
 └─ NO
    Q: Do you need to load existing data (CSV, Parquet, DB exports)?
    ├─ YES (Python preferred) → Section 3 → Section 7 (PyIceberg)
-   ├─ YES (need transforms/JOINs) → Section 3 → Section 6 (PySpark)
+   ├─ YES (need transforms) → Section 3 → Section 6 (PySpark)
    └─ NO
       Q: Do you need to query existing Iceberg tables?
-      ├─ YES (simple analytics, single table) → Section 8 (R2 SQL)
-      └─ YES (JOINs, windows, complex) → Section 6 (PySpark)
+      ├─ YES (analytics, JOINs, aggregations) → Section 8 (R2 SQL)
+      └─ YES (write-back, complex ETL, Spark ecosystem) → Section 6 (PySpark)
+
+Q: Do you need to ingest Cloudflare logs (HTTP, firewall, DNS, Workers)?
+└─ YES → Section 5 (Pipelines — Logpush destination)
 
 Q: Do you need a dashboard or API over the data?
 └─ YES → Section 11 (Worker Patterns)
@@ -62,7 +66,10 @@ Q: Do you need to manage catalog metadata programmatically?
 | Load CSV/Parquet → query with SQL | Setup infra → PySpark or PyIceberg load → Query with R2 SQL |
 | Build a real-time dashboard | Setup infra → Pipeline for ingest → Worker serving R2 SQL queries |
 | Transform data between tables | Setup infra → PySpark INSERT INTO SELECT |
+| Join data across tables | Setup infra → Load data → R2 SQL JOINs (or PySpark for write-back) |
+| Ingest Cloudflare logs | Setup infra → Configure Logpush with Pipelines destination |
 | Connect external engine (Snowflake, DuckDB, Trino) | Setup infra → Use catalog URI + token with that engine's Iceberg connector |
+| Provision infra with Terraform | Use `cloudflare_pipeline_stream`, `cloudflare_pipeline_sink`, `cloudflare_pipeline` resources |
 
 ---
 
@@ -528,10 +535,12 @@ wrangler.jsonc:
 ```jsonc
 {
   "pipelines": [
-    {"pipeline": "<STREAM_ID>", "binding": "MY_STREAM"}
+    {"stream": "<STREAM_ID>", "binding": "MY_STREAM"}
   ]
 }
 ```
+
+> **Note:** The binding field was renamed from `"pipeline"` to `"stream"` in June 2026. The old `"pipeline"` field is deprecated but still accepted.
 
 Worker code:
 ```typescript
@@ -567,6 +576,73 @@ INSERT INTO my_sink SELECT * FROM filtered;
 
 -- UNNEST arrays (one per SELECT)
 SELECT UNNEST(tags) AS tag FROM my_stream;
+```
+
+### Logpush as a Pipelines Source
+
+Pipelines is available as a native Logpush destination. You can send Cloudflare logs directly to Pipelines to ingest, transform with SQL, and store as Parquet or Iceberg tables in R2.
+
+**Supported Logpush datasets:**
+
+| Scope | Datasets |
+|---|---|
+| Zone | `http_requests`, `firewall_events`, `dns_logs` |
+| Account | `workers_trace_events` |
+
+**Example: Logpush with SQL transformation:**
+```sql
+INSERT INTO http_logs_sink
+SELECT
+  ClientIP,
+  EdgeResponseStatus,
+  to_timestamp_micros(EdgeStartTimestamp) AS event_time,
+  upper(ClientRequestMethod) AS method,
+  sha256(ClientIP) AS hashed_ip
+FROM http_logs_stream
+WHERE EdgeResponseStatus >= 400;
+```
+
+Pipelines SQL supports string functions, regex, hashing, JSON extraction, timestamp conversion, conditional expressions, and more. Configure via Dashboard (**Logpush** → **Create a Logpush job** → **Pipelines** destination) or API.
+
+### Terraform (Infrastructure as Code)
+
+Pipelines resources can be managed with Terraform using the Cloudflare provider:
+
+```hcl
+resource "cloudflare_pipeline_stream" "my_stream" {
+  account_id = var.cloudflare_account_id
+  name       = "my_stream"
+  format     = { type = "json" }
+  schema = {
+    fields = [{
+      name     = "value"
+      type     = "json"
+      required = true
+    }]
+  }
+  http           = { enabled = true, authentication = false, cors = {} }
+  worker_binding = { enabled = false }
+}
+
+resource "cloudflare_pipeline_sink" "my_sink" {
+  account_id = var.cloudflare_account_id
+  name       = "my_sink"
+  type       = "r2_data_catalog"
+  format     = { type = "parquet" }
+  schema     = { fields = [] }
+  config = {
+    account_id = var.cloudflare_account_id
+    bucket     = cloudflare_r2_bucket.pipeline_bucket.name
+    table_name = "my_table"
+    token      = var.catalog_token
+  }
+}
+
+resource "cloudflare_pipeline" "my_pipeline" {
+  account_id = var.cloudflare_account_id
+  name       = "my_pipeline"
+  sql        = "INSERT INTO ${cloudflare_pipeline_sink.my_sink.name} SELECT * FROM ${cloudflare_pipeline_stream.my_stream.name}"
+}
 ```
 
 ### Deleting Pipeline Resources (REST API)
@@ -607,7 +683,7 @@ curl -X DELETE "$BASE_URL/streams/{stream-id}" -H "Authorization: Bearer $API_TO
 
 ## 6. Batch Data Management with PySpark + Iceberg
 
-PySpark is the primary tool for: batch loading, creating derived tables, transforms between tables, table maintenance, JOINs, window functions, and anything R2 SQL can't do.
+PySpark is the primary tool for: batch loading, creating derived tables, transforms between tables, table maintenance, write-back operations, and any ETL that requires the Spark ecosystem. Note: R2 SQL now supports JOINs, subqueries, and window functions for read-only analytics.
 
 ### Spark Session Configuration
 
@@ -675,7 +751,7 @@ CREATE TABLE IF NOT EXISTS my_namespace.my_table (
 """)
 ```
 
-> **R2 SQL requires partitioned tables.** Always include `PARTITIONED BY (days(__ingest_ts))` or another time-based partition. Unpartitioned tables cannot be queried by R2 SQL.
+> **Partitioning recommended for large tables.** Include `PARTITIONED BY (days(__ingest_ts))` or another time-based partition for tables with >1000 files. Unpartitioned tables are supported in R2 SQL for smaller datasets.
 
 ### Loading Data
 
@@ -828,7 +904,7 @@ table = catalog.load_table(("my_namespace", "my_table"))
 
 ## 8. Querying with R2 SQL
 
-R2 SQL is a serverless, distributed query engine (built on Apache DataFusion). It queries Iceberg tables stored in R2 Data Catalog. **Read-only, single-table queries only.**
+R2 SQL is a serverless, distributed query engine (built on Apache DataFusion). It queries Iceberg tables stored in R2 Data Catalog. **Read-only.** Supports JOINs, subqueries, window functions, and multi-table queries.
 
 ### Via Wrangler CLI
 
@@ -929,7 +1005,7 @@ Error:
 ```json
 {
   "success": false,
-  "errors": [{"code": 40003, "message": "unsupported feature: JOIN operations are not supported"}]
+  "errors": [{"code": 40003, "message": "unsupported feature: OFFSET clause is not supported"}]
 }
 ```
 
@@ -937,7 +1013,7 @@ Error:
 
 1. **ALWAYS include `cf-kirby-execution-mode: ddf` header.** Without it, you get a legacy backend missing most functions and features.
 2. **ALWAYS implement retries** (2-3 attempts, 3-second delay). The distributed engine occasionally returns 500/502/503 on first attempt. This is expected.
-3. **Tables MUST be partitioned.** Unpartitioned tables return errors.
+3. **Partitioned tables recommended.** Unpartitioned tables are supported for small datasets (<1000 files), but partitioned tables perform better at scale.
 4. **Default LIMIT is 500.** Maximum LIMIT is 10,000.
 
 ---
@@ -948,28 +1024,85 @@ Error:
 
 ```sql
 -- Full query structure
-SELECT column_list | expression | aggregation_function
+SELECT [DISTINCT] column_list | expression | aggregation_function
 FROM namespace_name.table_name
+[JOIN namespace_name.table_name ON condition]
 [WHERE conditions]
 [GROUP BY column_list]
 [HAVING conditions]
 [ORDER BY expression [ASC | DESC]]
 [LIMIT number]
 
--- CTEs (single-table only, no JOINs within CTEs)
+-- JOINs (all types supported)
+SELECT columns
+FROM namespace.table1 alias1
+[INNER | LEFT | RIGHT | FULL OUTER | CROSS] JOIN namespace.table2 alias2
+  ON alias1.column = alias2.column
+[WHERE conditions]
+
+-- Implicit join
+SELECT columns
+FROM namespace.table1 alias1, namespace.table2 alias2
+WHERE alias1.column = alias2.column
+
+-- Multi-way joins (3+ tables)
+SELECT z.domain, h.method, f.action, COUNT(*) AS cnt
+FROM namespace.zones z
+INNER JOIN namespace.http_requests h ON z.zone_id = h.zone_id
+INNER JOIN namespace.firewall_events f ON z.zone_id = f.zone_id
+GROUP BY z.domain, h.method, f.action
+ORDER BY cnt DESC
+LIMIT 20
+
+-- Subqueries (IN, EXISTS, scalar, derived tables)
+SELECT * FROM namespace.table1
+WHERE id IN (SELECT id FROM namespace.table2 WHERE condition)
+
+SELECT * FROM namespace.table1 t1
+WHERE EXISTS (SELECT 1 FROM namespace.table2 t2 WHERE t2.id = t1.id)
+
+SELECT col1, (SELECT COUNT(*) FROM namespace.table2 t2 WHERE t2.id = t1.id) AS cnt
+FROM namespace.table1 t1
+
+-- Derived tables (subqueries in FROM)
+SELECT sub.domain, sub.total
+FROM (
+    SELECT domain, COUNT(*) AS total
+    FROM namespace.zones z
+    INNER JOIN namespace.http_requests h ON z.zone_id = h.zone_id
+    GROUP BY domain
+) sub
+WHERE sub.total > 1000
+
+-- CTEs (can reference different tables, include JOINs)
 WITH cte_name AS (
     SELECT ... FROM namespace.table WHERE ...
 )
 SELECT ... FROM cte_name
 
--- Chained CTEs (all must derive from same underlying table)
-WITH filtered AS (
-    SELECT ... FROM namespace.table WHERE ...
+-- Multi-table CTEs with JOINs
+WITH top_zones AS (
+    SELECT zone_id, COUNT(*) AS req_count
+    FROM namespace.http_requests
+    GROUP BY zone_id
+    ORDER BY req_count DESC LIMIT 50
 ),
-summary AS (
-    SELECT ... FROM filtered GROUP BY ...
+zone_threats AS (
+    SELECT zone_id, COUNT(*) AS threat_count
+    FROM namespace.firewall_events
+    WHERE risk_score > 0.5
+    GROUP BY zone_id
 )
-SELECT * FROM summary
+SELECT tz.zone_id, tz.req_count, COALESCE(zt.threat_count, 0) AS threats
+FROM top_zones tz
+LEFT JOIN zone_threats zt ON tz.zone_id = zt.zone_id
+ORDER BY tz.req_count DESC LIMIT 20
+
+-- Window functions
+SELECT domain, plan,
+    ROW_NUMBER() OVER (PARTITION BY plan ORDER BY domain) AS rn
+FROM namespace.zones
+LIMIT 10
 
 -- Schema discovery
 SHOW DATABASES;
@@ -979,28 +1112,35 @@ DESCRIBE namespace_name.table_name;
 
 -- Execution plan
 EXPLAIN SELECT ...;
+EXPLAIN FORMAT JSON SELECT ...;
 ```
 
 ### What Does NOT Work
 
 | Feature | Error / Behavior | Workaround |
 |---|---|---|
-| JOINs (any type) | "unsupported feature: JOIN operations" | Denormalize into single table, or use Spark/DuckDB |
-| Subqueries (FROM, WHERE, scalar) | "unsupported feature: subqueries" | Flatten query or use multiple sequential queries |
-| SELECT DISTINCT | "unsupported feature: SELECT DISTINCT" | Use GROUP BY instead |
-| COUNT(DISTINCT col) | Not supported | Use `approx_distinct(col)` |
 | OFFSET | "unsupported feature: OFFSET clause" | Use cursor-based pagination with WHERE + ORDER BY |
-| UNION / INTERSECT / EXCEPT | Not supported | Run separate queries, combine client-side |
-| Window functions (OVER) | "unsupported feature: window functions" | Use Spark/DuckDB |
-| PERCENTILE_CONT / MEDIAN | Not supported | Use `approx_percentile_cont()` / `approx_median()` |
+| UNION / INTERSECT / EXCEPT | "sql parser error: Expected: end of statement, found: UNION" | Run separate queries, combine client-side |
+| LATERAL derived tables | Not supported | Subqueries in FROM cannot reference columns from other tables in the same FROM |
 | ARRAY_AGG / STRING_AGG | Blocked (memory safety) | No alternative in R2 SQL |
 | INSERT / UPDATE / DELETE | "only read-only queries" | Use PySpark or PyIceberg |
 | CREATE / DROP / ALTER | "only read-only queries" | Use PySpark, PyIceberg, or wrangler |
 | UNNEST / PIVOT / UNPIVOT | Not supported | — |
-| JSON path operators (->>)  | Not supported | Denormalize JSON fields into columns; use struct columns |
-| Unpartitioned tables | Error | Always partition tables |
 | SELECT without FROM | "query must reference at least one table" | Must reference a table |
-| Multiple tables in FROM | Single-table only | — |
+
+### What IS Now Supported (Previously Unavailable)
+
+| Feature | Added | Notes |
+|---|---|---|
+| **JOINs** (INNER, LEFT, RIGHT, FULL OUTER, CROSS, implicit) | May 2026 | Multi-way joins (3+ tables) also supported |
+| **Subqueries** (IN, NOT IN, EXISTS, NOT EXISTS, scalar, derived tables) | May 2026 | Derived tables can be joined with other derived tables |
+| **SELECT DISTINCT** | May 2026 | Works on all column types |
+| **COUNT(DISTINCT col)** | May 2026 | Works; use `approx_distinct()` for better performance on large datasets |
+| **Window functions** (ROW_NUMBER, RANK, etc. with OVER/PARTITION BY) | May 2026 | — |
+| **Multi-table CTEs** | May 2026 | CTEs can reference different tables and include JOINs |
+| **JSON functions** | Apr 2026 | `json_get_str`, `json_get_int`, `json_get_bool`, `json_contains`, etc. |
+| **EXPLAIN FORMAT JSON** | Apr 2026 | Returns structured JSON for programmatic analysis |
+| **Unpartitioned tables** | Apr 2026 | Supported for tables with <1000 files; partitioning still recommended at scale |
 
 ### Expressions
 
@@ -1054,7 +1194,7 @@ SELECT EXTRACT(YEAR FROM ts) AS yr, EXTRACT(MONTH FROM ts) AS mo
 
 **Positional (2):** `first_value(col ORDER BY ...)`, `last_value(col ORDER BY ...)`
 
-### 163+ Scalar Functions (Categorized)
+### 173+ Scalar Functions (Categorized)
 
 **Core:** `nullif`, `coalesce`, `nvl`/`ifnull`, `nvl2`, `greatest`, `least`, `arrow_typeof`, `arrow_cast`, `named_struct`, `get_field`, `struct`/`row`
 
@@ -1072,11 +1212,17 @@ SELECT EXTRACT(YEAR FROM ts) AS yr, EXTRACT(MONTH FROM ts) AS mo
 
 **Encoding:** `encode`, `decode` (base64)
 
+**JSON:** `json_get_str(col, key, ...)`, `json_get_int(col, key, ...)`, `json_get_float(col, key, ...)`, `json_get_bool(col, key, ...)`, `json_contains(col, key)`, `json_length(col)`
+
+> JSON functions accept variadic path arguments for nested access: `json_get_int(doc, 'user', 'profile', 'level')` extracts `doc.user.profile.level`.
+
 **Array (46):** `make_array`, `array_to_string`, `string_to_array`, `range`, `generate_series`, `array_dims`, `cardinality`, `array_ndims`, `array_append`, `array_prepend`, `array_concat`, `array_except`, `array_element`, `array_pop_back`, `array_pop_front`, `array_slice`, `array_any_value`, `array_has`, `array_has_all`, `array_has_any`, `empty`, `array_length`, `flatten`, `array_max`, `array_min`, `array_sort`, `array_repeat`, `array_resize`, `array_reverse`, `array_distinct`, `array_intersect`, `array_union`, `array_position`, `array_positions`, `array_remove`, `array_remove_all`, `array_remove_n`, `array_replace`, `array_replace_n`, `array_replace_all`, and more
 
 **Map (4 working):** `map`, `map_keys`, `map_values`, `map_extract`
 
 > **BUG:** `map_entries()` fails on stored map columns (error 80001). Use `map_keys()`, `map_values()`, or `map_extract()` instead.
+
+**Window Functions:** `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `NTILE()`, `LAG()`, `LEAD()`, `FIRST_VALUE()`, `LAST_VALUE()` with `OVER (PARTITION BY ... ORDER BY ...)`
 
 ### Data Types
 
@@ -1254,7 +1400,7 @@ wrangler.jsonc:
 {
   "name": "my-collector",
   "pipelines": [
-    {"pipeline": "<STREAM_ID>", "binding": "EVENT_STREAM"}
+    {"stream": "<STREAM_ID>", "binding": "EVENT_STREAM"}
   ],
   "triggers": {
     "crons": ["*/5 * * * *"]
@@ -1350,7 +1496,8 @@ npx wrangler r2 bucket catalog snapshot-expiration disable $BUCKET_NAME
 - Compacts up to 2 GB worth of files per hour per table
 - Only Parquet format supported
 - Min target: 64 MB, Max target: 512 MB
-- Orphan file cleanup not yet supported automatically
+
+> **Snapshot expiration now removes unreferenced data files** (as of April 2026). Previously, snapshot expiration only cleaned up metadata files (manifests, manifest lists). Now, when a snapshot is expired, any data files no longer referenced by retained snapshots are automatically deleted from R2 storage. This eliminates the need for manual `remove_orphan_files` operations in most cases.
 
 ### Manual Maintenance via PySpark
 
@@ -1437,6 +1584,43 @@ curl -X POST "https://api.cloudflare.com/client/v4/graphql" \
   }'
 ```
 
+### R2 Data Catalog Metrics (GraphQL Analytics API)
+
+R2 Data Catalog exposes two GraphQL datasets for monitoring catalog operations and table maintenance:
+
+**`r2CatalogDataOperationsAdaptiveGroups`** — Tracks Iceberg REST API requests:
+
+| Metric | Field | Aggregation | Description |
+|---|---|---|---|
+| Request count | `count` | count | Total REST API requests |
+| Request body bytes | `requestBodyBytes` | sum | Total bytes in request bodies |
+| Request duration | `requestDurationMs` | sum, avg, quantiles | Duration in milliseconds |
+
+**Dimensions:** `warehouseName`, `operation` (e.g., `load-table`, `list-namespaces`, `commit-table`), `namespaceName`, `tableName`, `httpStatus`, `datetime`, `date`, `datetimeHour`, `datetimeMinute`, `datetimeFiveMinutes`, `datetimeFifteenMinutes`
+
+**`r2CatalogTableMaintenanceAdaptiveGroups`** — Tracks compaction and snapshot expiration jobs:
+
+| Metric | Field | Aggregation | Description |
+|---|---|---|---|
+| Job count | `count` | count | Total maintenance jobs |
+| Files processed | `filesProcessed` | sum | Input files processed |
+| Files output | `filesOutput` | sum | Output files created |
+| Input bytes | `inputBytes` | sum | Bytes read by jobs |
+| Output bytes | `outputBytes` | sum | Bytes written by jobs |
+| Job duration | `jobDurationMs` | sum, avg, quantiles | Duration in milliseconds |
+
+**Example: Query catalog operations by warehouse:**
+```bash
+curl -X POST "https://api.cloudflare.com/client/v4/graphql" \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "query { viewer { accounts(filter: {accountTag: \"'$ACCOUNT_ID'\"}) { r2CatalogDataOperationsAdaptiveGroups(filter: {warehouseName: \"'$BUCKET_NAME'\", datetime_geq: \"2026-06-01T00:00:00Z\"}, limit: 10) { count dimensions { operation datetimeHour } } } } }"
+  }'
+```
+
+**Dashboard metrics:** The R2 Data Catalog dashboard **Metrics** tab displays five charts: Bytes Compacted, Files Compacted, Catalog Requests, Storage Size, and Snapshots Expired.
+
 ### R2 SQL Per-Query Metrics
 
 Every R2 SQL response includes:
@@ -1451,7 +1635,7 @@ Every R2 SQL response includes:
 
 > **Note:** There is no dedicated R2 SQL GraphQL analytics dataset. R2 SQL observability comes only from per-query response metrics. The `r2OperationsAdaptiveGroups` dataset tracks R2 bucket operations (reads/writes), not SQL queries specifically.
 
-Use `EXPLAIN SELECT ...` for execution plans showing predicate pushdown and file pruning.
+Use `EXPLAIN SELECT ...` or `EXPLAIN FORMAT JSON SELECT ...` for execution plans showing predicate pushdown and file pruning. `EXPLAIN FORMAT JSON` returns structured JSON for programmatic analysis and observability integrations.
 
 ### Monitoring Silent Failures
 
@@ -1496,17 +1680,31 @@ CSV/Parquet/DB → PySpark (load + transform) → R2 (Iceberg) → R2 SQL or Spa
 
 ```
 Source A → Pipeline A ──┐
-Source B → Pipeline B ──┼→ R2 Bucket (multiple Iceberg tables) → R2 SQL
-Source C → PySpark    ──┘                                       → Spark (JOINs)
-                                                                → DuckDB / Trino / Snowflake
+Source B → Pipeline B ──┼→ R2 Bucket (multiple Iceberg tables) → R2 SQL (JOINs)
+Source C → PySpark    ──┘                                       → Spark (write-back)
+Logpush  → Pipeline D──┘                                       → DuckDB / Trino / Snowflake
 ```
 
 **Steps:**
 1. Create R2 bucket + enable catalog
 2. Create multiple pipelines writing to different namespace.table combinations
-3. Load batch data via PySpark into additional tables
-4. Query individual tables via R2 SQL
-5. Use Spark/DuckDB/Trino for cross-table JOINs (connect to catalog URI)
+3. Optionally configure Logpush with Pipelines destination for Cloudflare logs
+4. Load batch data via PySpark into additional tables
+5. Query across tables with R2 SQL JOINs
+6. Use Spark/DuckDB/Trino for write-back operations or complex ETL (connect to catalog URI)
+
+### Pattern D: Cloudflare Logs Analytics
+
+```
+Cloudflare Edge → Logpush → Pipelines (transform SQL) → R2 (Iceberg) → R2 SQL queries
+```
+
+**Steps:**
+1. Create R2 bucket + enable catalog (Section 3)
+2. Configure Logpush with Pipelines destination via Dashboard or API
+3. Define SQL transforms to filter, reshape, or redact log fields (Section 5)
+4. Query logs with R2 SQL, including JOINs across log datasets (Section 8)
+5. Build Dashboard Worker for real-time log analytics (Section 11)
 
 ### Connecting External Engines
 
@@ -1518,7 +1716,47 @@ Any Iceberg-compatible engine can read/write the same tables using:
 
 ---
 
-## 15. Critical Gotchas (Read Before Building)
+## 15. Pricing
+
+All three products have published pricing. **Billing is not yet enabled — Cloudflare will provide at least 30 days notice before charging.**
+
+### Pipelines Pricing
+
+| Dimension | Workers Free | Workers Paid |
+|---|---|---|
+| **Streams (ingress)** | Unlimited | Unlimited (free) |
+| **SQL transforms** | 1 GB / month included | 50 GB / month included, then $0.04 / GB |
+| **Sinks — JSON** | 1 GB / month included | 50 GB / month included, then $0.03 / GB |
+| **Sinks — Parquet / Iceberg** | 1 GB / month included | 50 GB / month included, then $0.06 / GB |
+
+> Sink egress is measured on uncompressed data. SQL transform pricing covers stateless transforms only (filter, reshape, unnest, cast, compute). Future stateful operations (aggregations, joins) may be priced separately.
+
+### R2 SQL Pricing
+
+| Dimension | Free Plan | Paid Plan |
+|---|---|---|
+| **Data scanned** | 1 GB / month | 10 GB / month included, then $0.0025 / GB ($2.50 / TB) |
+
+- Data scanned = compressed bytes read from R2 storage (matches on-disk Parquet file sizes)
+- Minimum per query: 10 MB
+- `EXPLAIN`, `SHOW`, `DESCRIBE` are free (no data scanned)
+- Failed queries (syntax errors, system errors caught before/during execution) are not charged
+
+### R2 Data Catalog Pricing
+
+| Dimension | Free Tier | Price |
+|---|---|---|
+| **Catalog operations** | 1M ops / month | $9.00 / million operations |
+| **Compaction — data processed** | 10 GB / month | $0.005 / GB |
+| **Compaction — objects processed** | 1M objects / month | $2.00 / million objects |
+
+> Catalog operations include metadata requests like creating tables, reading table metadata, and updating properties. Compaction charges apply only when automatic compaction is enabled.
+
+Standard R2 storage and operations charges apply separately to all products.
+
+---
+
+## 16. Critical Gotchas (Read Before Building)
 
 ### Pipelines
 
@@ -1534,39 +1772,45 @@ Any Iceberg-compatible engine can read/write the same tables using:
 | 8 | **REST API sink field names differ from CLI flags.** | See the table in Section 5. `r2_data_catalog` vs `r2-data-catalog`, `table_name` vs `table`, `token` vs `catalog-token`. |
 | 9 | **Schema validation is deferred.** Invalid events are accepted but silently dropped during processing. | Monitor errors via GraphQL `pipelinesUserErrorsAdaptiveGroups`. |
 | 10 | **Metrics take 5-10 minutes to populate** after pipeline creation. | Don't panic if metrics are empty immediately. |
+| 11 | **Wrangler binding field renamed from `pipeline` to `stream`** (June 2026). | Old `"pipeline"` field is deprecated but still accepted. Update configs to use `"stream"`. |
+| 12 | **Pipelines is a native Logpush destination.** | Can ingest `http_requests`, `firewall_events`, `dns_logs`, and `workers_trace_events` datasets. |
+| 13 | **Terraform resources available** for Pipelines. | `cloudflare_pipeline_stream`, `cloudflare_pipeline_sink`, `cloudflare_pipeline`. |
 
 ### R2 SQL
 
 | # | Gotcha | Impact |
 |---|---|---|
-| 11 | **ALWAYS use `cf-kirby-execution-mode: ddf` header.** | Without it, you get a legacy backend missing most functions and features. |
-| 12 | **Tables MUST be partitioned.** | Unpartitioned tables return errors in R2 SQL. Always `PARTITIONED BY (days(...))`. |
-| 13 | **ALWAYS implement retries** (2-3 attempts, 3s delay). | 500/502/503 on first attempt is normal for the distributed engine. |
-| 14 | **`map_entries()` fails on stored map columns** (error 80001). | Use `map_keys()`, `map_values()`, `map_extract()` instead. |
-| 15 | **No JOINs, no subqueries, no window functions, no DISTINCT.** | Single-table, scan-filter-aggregate queries only. Use Spark for complex analytics. |
-| 16 | **CTEs are single-table only.** No JOINs or cross-table references within CTEs. | All CTEs must derive from the same underlying table. |
-| 17 | **Default LIMIT is 500, max is 10,000.** | Use cursor-based pagination with WHERE + ORDER BY for larger result sets. |
-| 18 | **`now()` / `current_time()` quantized to 10ms** boundaries. | Security measure, not a bug. |
-| 19 | **R2 SQL requires `WRANGLER_R2_SQL_AUTH_TOKEN` env var for wrangler CLI.** | Does not use the OAuth session from `wrangler login`. |
-| 20 | **Performance depends on file count.** 200 small files = 4-9s/query; 10 compacted files = 1-3s. | Enable compaction. |
+| 14 | **ALWAYS use `cf-kirby-execution-mode: ddf` header.** | Without it, you get a legacy backend missing most functions and features. |
+| 15 | **Partition tables with >1000 files.** | Unpartitioned tables now work for small datasets. For large tables (>1000 files), always `PARTITIONED BY (days(...))`. |
+| 16 | **ALWAYS implement retries** (2-3 attempts, 3s delay). | 500/502/503 on first attempt is normal for the distributed engine. |
+| 17 | **`map_entries()` fails on stored map columns** (error 80001). | Use `map_keys()`, `map_values()`, `map_extract()` instead. |
+| 18 | **JOINs, subqueries, window functions, DISTINCT all work now** (as of May 2026). | Previous single-table limitation is gone. Multi-table queries are fully supported. |
+| 19 | **Multi-way JOINs on large tables may exceed resource limits.** | Use WHERE filters to reduce intermediate result sizes. Join through dimension tables rather than cross-joining large fact tables. Be cautious with `COUNT(DISTINCT)` across multi-way joins. |
+| 20 | **Default LIMIT is 500, max is 10,000.** | Use cursor-based pagination with WHERE + ORDER BY for larger result sets. |
+| 21 | **`now()` / `current_time()` quantized to 10ms** boundaries. | Security measure, not a bug. |
+| 22 | **R2 SQL requires `WRANGLER_R2_SQL_AUTH_TOKEN` env var for wrangler CLI.** | Does not use the OAuth session from `wrangler login`. |
+| 23 | **Performance depends on file count.** 200 small files = 4-9s/query; 10 compacted files = 1-3s. | Enable compaction. |
+| 24 | **UNION / INTERSECT / EXCEPT not supported.** | Run separate queries and combine results client-side. |
+| 25 | **OFFSET not supported.** | Use cursor-based pagination with WHERE + ORDER BY. |
 
 ### PySpark / Iceberg
 
 | # | Gotcha | Impact |
 |---|---|---|
-| 21 | **Orphan file removal requires S3 credentials.** Vended credentials produce `NoAuthWithAWSException`. | Include S3 access/secret keys in Spark config for orphan removal. |
-| 22 | **First Spark session startup: ~30-60s** for JAR downloads. | Cached after first run. |
-| 23 | **Iceberg version must be `1.6.1`** | Must match what R2 Data Catalog supports. |
-| 24 | **`X-Iceberg-Access-Delegation: vended-credentials` is required.** | Without it, catalog authentication fails. |
+| 26 | **Orphan file removal requires S3 credentials.** Vended credentials produce `NoAuthWithAWSException`. | Include S3 access/secret keys in Spark config for orphan removal. Note: snapshot expiration now automatically removes unreferenced data files, reducing the need for manual orphan cleanup. |
+| 27 | **First Spark session startup: ~30-60s** for JAR downloads. | Cached after first run. |
+| 28 | **Iceberg version must be `1.6.1`** | Must match what R2 Data Catalog supports. |
+| 29 | **`X-Iceberg-Access-Delegation: vended-credentials` is required.** | Without it, catalog authentication fails. |
 
 ### R2 Data Catalog API
 
 | # | Gotcha | Impact |
 |---|---|---|
-| 25 | **Nested namespace separator in URLs is `%1F`** (Unit Separator). | Not `/` or `.` — use `parent%1Fchild` in URL paths. |
-| 26 | **Compaction requires a stored credential.** | Must call the credential endpoint to store an API token for compaction to use. |
-| 27 | **Compaction runs up to 2 GB per hour per table** during open beta. | Large backlogs of small files take time to compact. |
+| 30 | **Nested namespace separator in URLs is `%1F`** (Unit Separator). | Not `/` or `.` — use `parent%1Fchild` in URL paths. |
+| 31 | **Compaction requires a stored credential.** | Must call the credential endpoint to store an API token for compaction to use. The new dashboard setup wizard creates this automatically. |
+| 32 | **Compaction runs up to 2 GB per hour per table** during open beta. | Large backlogs of small files take time to compact. |
+| 33 | **Snapshot expiration now removes data files** (as of April 2026). | Previously only cleaned metadata. Now handles both metadata and data file cleanup automatically. |
 
 ---
 
-*End of Cloudflare Data Platform Skill*
+*End of Cloudflare Data Platform Skill — Last updated June 2026*
