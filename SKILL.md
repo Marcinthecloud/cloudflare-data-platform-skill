@@ -505,7 +505,6 @@ curl -s -X POST \
   "https://api.sql.cloudflarestorage.com/api/v1/accounts/$ACCOUNT_ID/r2-sql/query/$BUCKET_NAME" \
   -H "Authorization: Bearer $API_TOKEN" \
   -H "Content-Type: application/json" \
-  -H "cf-kirby-execution-mode: ddf" \
   -d '{"query": "SELECT COUNT(*) AS total FROM my_namespace.my_table"}'
 ```
 
@@ -683,7 +682,7 @@ curl -X DELETE "$BASE_URL/streams/{stream-id}" -H "Authorization: Bearer $API_TO
 
 ## 6. Batch Data Management with PySpark + Iceberg
 
-PySpark is the primary tool for: batch loading, creating derived tables, transforms between tables, table maintenance, write-back operations, and any ETL that requires the Spark ecosystem. Note: R2 SQL now supports JOINs, subqueries, and window functions for read-only analytics.
+PySpark is the primary tool for: batch loading, creating derived tables, transforms between tables, table maintenance, write-back operations, and any ETL that requires the Spark ecosystem. Note: R2 SQL now supports JOINs, subqueries, and UNION/INTERSECT/EXCEPT for read-only analytics. Window functions (OVER) are not supported in R2 SQL — use PySpark for windowed analytics.
 
 ### Spark Session Configuration
 
@@ -904,7 +903,7 @@ table = catalog.load_table(("my_namespace", "my_table"))
 
 ## 8. Querying with R2 SQL
 
-R2 SQL is a serverless, distributed query engine (built on Apache DataFusion). It queries Iceberg tables stored in R2 Data Catalog. **Read-only.** Supports JOINs, subqueries, window functions, and multi-table queries.
+R2 SQL is a serverless, distributed query engine (built on Apache DataFusion). It queries Iceberg tables stored in R2 Data Catalog. **Read-only.** Supports JOINs, subqueries, UNION/INTERSECT/EXCEPT, SELECT DISTINCT, and multi-table queries. Window functions (OVER) are not supported.
 
 ### Via Wrangler CLI
 
@@ -920,7 +919,7 @@ npx wrangler r2 sql query "$WAREHOUSE" \
 ### Via REST API (Python)
 
 ```python
-import requests, time
+import requests
 
 ACCOUNT_ID = "$ACCOUNT_ID"
 BUCKET = "$BUCKET_NAME"
@@ -929,30 +928,18 @@ API_URL = f"https://api.sql.cloudflarestorage.com/api/v1/accounts/{ACCOUNT_ID}/r
 HEADERS = {
     "Authorization": f"Bearer $API_TOKEN",
     "Content-Type": "application/json",
-    "cf-kirby-execution-mode": "ddf",    # ALWAYS include this header
 }
 
-def r2sql(query, retries=3):
-    """Execute R2 SQL query with retry logic for transient errors."""
-    for attempt in range(retries):
-        try:
-            resp = requests.post(
-                API_URL, headers=HEADERS,
-                json={"query": query}, timeout=180
-            )
-            if resp.status_code == 200:
-                body = resp.json()
-                return body["result"]["rows"], body["result"]["metrics"]
-            if resp.status_code in (500, 502, 503) and attempt < retries - 1:
-                time.sleep(3)
-                continue
-            return None, resp.json()
-        except requests.exceptions.Timeout:
-            if attempt < retries - 1:
-                time.sleep(3)
-                continue
-            return None, {"error": "timeout"}
-    return None, {"error": "max retries"}
+def r2sql(query):
+    """Execute R2 SQL query."""
+    resp = requests.post(
+        API_URL, headers=HEADERS,
+        json={"query": query}, timeout=180
+    )
+    if resp.status_code == 200:
+        body = resp.json()
+        return body["result"]["rows"], body["result"]["metrics"]
+    return None, resp.json()
 
 # Usage
 rows, metrics = r2sql("""
@@ -971,7 +958,6 @@ curl -X POST \
   "https://api.sql.cloudflarestorage.com/api/v1/accounts/$ACCOUNT_ID/r2-sql/query/$BUCKET_NAME" \
   -H "Authorization: Bearer $API_TOKEN" \
   -H "Content-Type: application/json" \
-  -H "cf-kirby-execution-mode: ddf" \
   -d '{"query": "SELECT COUNT(*) AS total FROM my_namespace.my_table"}'
 ```
 
@@ -1011,10 +997,8 @@ Error:
 
 ### Critical R2 SQL Rules
 
-1. **ALWAYS include `cf-kirby-execution-mode: ddf` header.** Without it, you get a legacy backend missing most functions and features.
-2. **ALWAYS implement retries** (2-3 attempts, 3-second delay). The distributed engine occasionally returns 500/502/503 on first attempt. This is expected.
-3. **Partitioned tables recommended.** Unpartitioned tables are supported for small datasets (<1000 files), but partitioned tables perform better at scale.
-4. **Default LIMIT is 500.** Maximum LIMIT is 10,000.
+1. **Partitioned tables recommended.** Unpartitioned tables are supported for small datasets (<1000 files), but partitioned tables perform better at scale.
+2. **Default LIMIT is 500.** Maximum LIMIT is 10,000.
 
 ---
 
@@ -1098,11 +1082,14 @@ FROM top_zones tz
 LEFT JOIN zone_threats zt ON tz.zone_id = zt.zone_id
 ORDER BY tz.req_count DESC LIMIT 20
 
--- Window functions
-SELECT domain, plan,
-    ROW_NUMBER() OVER (PARTITION BY plan ORDER BY domain) AS rn
-FROM namespace.zones
-LIMIT 10
+-- Set operations (UNION, INTERSECT, EXCEPT)
+SELECT zone_id FROM namespace.firewall_events WHERE action = 'block'
+UNION
+SELECT zone_id FROM namespace.http_requests WHERE risk_score > 0.8
+
+SELECT zone_id FROM namespace.zones WHERE plan = 'enterprise'
+EXCEPT
+SELECT zone_id FROM namespace.compaction_history
 
 -- Schema discovery
 SHOW DATABASES;
@@ -1120,7 +1107,8 @@ EXPLAIN FORMAT JSON SELECT ...;
 | Feature | Error / Behavior | Workaround |
 |---|---|---|
 | OFFSET | "unsupported feature: OFFSET clause" | Use cursor-based pagination with WHERE + ORDER BY |
-| UNION / INTERSECT / EXCEPT | "sql parser error: Expected: end of statement, found: UNION" | Run separate queries, combine client-side |
+| Window functions (OVER) | "unsupported feature: window functions (OVER clause)" | No alternative in R2 SQL; use PySpark for windowed analytics |
+| func(DISTINCT ...) on aggregates | Unsupported on all aggregate functions | Use `approx_distinct()` for counting distinct values |
 | LATERAL derived tables | Not supported | Subqueries in FROM cannot reference columns from other tables in the same FROM |
 | ARRAY_AGG / STRING_AGG | Blocked (memory safety) | No alternative in R2 SQL |
 | INSERT / UPDATE / DELETE | "only read-only queries" | Use PySpark or PyIceberg |
@@ -1134,9 +1122,8 @@ EXPLAIN FORMAT JSON SELECT ...;
 |---|---|---|
 | **JOINs** (INNER, LEFT, RIGHT, FULL OUTER, CROSS, implicit) | May 2026 | Multi-way joins (3+ tables) also supported |
 | **Subqueries** (IN, NOT IN, EXISTS, NOT EXISTS, scalar, derived tables) | May 2026 | Derived tables can be joined with other derived tables |
-| **SELECT DISTINCT** | May 2026 | Works on all column types |
-| **COUNT(DISTINCT col)** | May 2026 | Works; use `approx_distinct()` for better performance on large datasets |
-| **Window functions** (ROW_NUMBER, RANK, etc. with OVER/PARTITION BY) | May 2026 | — |
+| **SELECT DISTINCT** | Jun 2026 | Works on all column types |
+| **UNION / INTERSECT / EXCEPT** | Jun 2026 | UNION ALL also supported |
 | **Multi-table CTEs** | May 2026 | CTEs can reference different tables and include JOINs |
 | **JSON functions** | Apr 2026 | `json_get_str`, `json_get_int`, `json_get_bool`, `json_contains`, etc. |
 | **EXPLAIN FORMAT JSON** | Apr 2026 | Returns structured JSON for programmatic analysis |
@@ -1221,8 +1208,6 @@ SELECT EXTRACT(YEAR FROM ts) AS yr, EXTRACT(MONTH FROM ts) AS mo
 **Map (4 working):** `map`, `map_keys`, `map_values`, `map_extract`
 
 > **BUG:** `map_entries()` fails on stored map columns (error 80001). Use `map_keys()`, `map_values()`, or `map_extract()` instead.
-
-**Window Functions:** `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `NTILE()`, `LAG()`, `LEAD()`, `FIRST_VALUE()`, `LAST_VALUE()` with `OVER (PARTITION BY ... ORDER BY ...)`
 
 ### Data Types
 
@@ -1341,29 +1326,21 @@ interface Env {
 async function queryR2SQL(env: Env, query: string): Promise<any> {
   const url = `https://api.sql.cloudflarestorage.com/api/v1/accounts/${env.ACCOUNT_ID}/r2-sql/query/${env.BUCKET}`;
 
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${env.R2_SQL_TOKEN}`,
-        "Content-Type": "application/json",
-        "cf-kirby-execution-mode": "ddf",
-      },
-      body: JSON.stringify({ query }),
-    });
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${env.R2_SQL_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ query }),
+  });
 
-    if (resp.ok) {
-      const data: any = await resp.json();
-      return data.result;
-    }
-
-    if ([500, 502, 503].includes(resp.status) && attempt < 2) {
-      await new Promise(r => setTimeout(r, 3000));
-      continue;
-    }
-
+  if (!resp.ok) {
     throw new Error(`R2 SQL error: ${resp.status} ${await resp.text()}`);
   }
+
+  const data: any = await resp.json();
+  return data.result;
 }
 
 export default {
@@ -1780,36 +1757,34 @@ Standard R2 storage and operations charges apply separately to all products.
 
 | # | Gotcha | Impact |
 |---|---|---|
-| 14 | **ALWAYS use `cf-kirby-execution-mode: ddf` header.** | Without it, you get a legacy backend missing most functions and features. |
-| 15 | **Partition tables with >1000 files.** | Unpartitioned tables now work for small datasets. For large tables (>1000 files), always `PARTITIONED BY (days(...))`. |
-| 16 | **ALWAYS implement retries** (2-3 attempts, 3s delay). | 500/502/503 on first attempt is normal for the distributed engine. |
-| 17 | **`map_entries()` fails on stored map columns** (error 80001). | Use `map_keys()`, `map_values()`, `map_extract()` instead. |
-| 18 | **JOINs, subqueries, window functions, DISTINCT all work now** (as of May 2026). | Previous single-table limitation is gone. Multi-table queries are fully supported. |
-| 19 | **Multi-way JOINs on large tables may exceed resource limits.** | Use WHERE filters to reduce intermediate result sizes. Join through dimension tables rather than cross-joining large fact tables. Be cautious with `COUNT(DISTINCT)` across multi-way joins. |
-| 20 | **Default LIMIT is 500, max is 10,000.** | Use cursor-based pagination with WHERE + ORDER BY for larger result sets. |
-| 21 | **`now()` / `current_time()` quantized to 10ms** boundaries. | Security measure, not a bug. |
-| 22 | **R2 SQL requires `WRANGLER_R2_SQL_AUTH_TOKEN` env var for wrangler CLI.** | Does not use the OAuth session from `wrangler login`. |
-| 23 | **Performance depends on file count.** 200 small files = 4-9s/query; 10 compacted files = 1-3s. | Enable compaction. |
-| 24 | **UNION / INTERSECT / EXCEPT not supported.** | Run separate queries and combine results client-side. |
-| 25 | **OFFSET not supported.** | Use cursor-based pagination with WHERE + ORDER BY. |
+| 14 | **Partition tables with >1000 files.** | Unpartitioned tables now work for small datasets. For large tables (>1000 files), always `PARTITIONED BY (days(...))`. |
+| 15 | **`map_entries()` fails on stored map columns** (error 80001). | Use `map_keys()`, `map_values()`, `map_extract()` instead. |
+| 16 | **JOINs, subqueries, UNION/INTERSECT/EXCEPT, SELECT DISTINCT all work now.** | JOINs and subqueries added May 2026. UNION/INTERSECT/EXCEPT and SELECT DISTINCT added Jun 2026. Previous single-table limitation is gone. |
+| 17 | **Window functions (OVER) are NOT supported.** | Use PySpark for windowed analytics. `func(DISTINCT ...)` on aggregates is also unsupported — use `approx_distinct()` instead. |
+| 18 | **Multi-way JOINs on large tables may exceed resource limits.** | Use WHERE filters to reduce intermediate result sizes. Join through dimension tables rather than cross-joining large fact tables. |
+| 19 | **Default LIMIT is 500, max is 10,000.** | Use cursor-based pagination with WHERE + ORDER BY for larger result sets. |
+| 20 | **`now()` / `current_time()` quantized to 10ms** boundaries. | Security measure, not a bug. |
+| 21 | **R2 SQL requires `WRANGLER_R2_SQL_AUTH_TOKEN` env var for wrangler CLI.** | Does not use the OAuth session from `wrangler login`. |
+| 22 | **Performance depends on file count.** 200 small files = 4-9s/query; 10 compacted files = 1-3s. | Enable compaction. |
+| 23 | **OFFSET not supported.** | Use cursor-based pagination with WHERE + ORDER BY. |
 
 ### PySpark / Iceberg
 
 | # | Gotcha | Impact |
 |---|---|---|
-| 26 | **Orphan file removal requires S3 credentials.** Vended credentials produce `NoAuthWithAWSException`. | Include S3 access/secret keys in Spark config for orphan removal. Note: snapshot expiration now automatically removes unreferenced data files, reducing the need for manual orphan cleanup. |
-| 27 | **First Spark session startup: ~30-60s** for JAR downloads. | Cached after first run. |
-| 28 | **Iceberg version must be `1.6.1`** | Must match what R2 Data Catalog supports. |
-| 29 | **`X-Iceberg-Access-Delegation: vended-credentials` is required.** | Without it, catalog authentication fails. |
+| 24 | **Orphan file removal requires S3 credentials.** Vended credentials produce `NoAuthWithAWSException`. | Include S3 access/secret keys in Spark config for orphan removal. Note: snapshot expiration now automatically removes unreferenced data files, reducing the need for manual orphan cleanup. |
+| 25 | **First Spark session startup: ~30-60s** for JAR downloads. | Cached after first run. |
+| 26 | **Iceberg version must be `1.6.1`** | Must match what R2 Data Catalog supports. |
+| 27 | **`X-Iceberg-Access-Delegation: vended-credentials` is required.** | Without it, catalog authentication fails. |
 
 ### R2 Data Catalog API
 
 | # | Gotcha | Impact |
 |---|---|---|
-| 30 | **Nested namespace separator in URLs is `%1F`** (Unit Separator). | Not `/` or `.` — use `parent%1Fchild` in URL paths. |
-| 31 | **Compaction requires a stored credential.** | Must call the credential endpoint to store an API token for compaction to use. The new dashboard setup wizard creates this automatically. |
-| 32 | **Compaction runs up to 2 GB per hour per table** during open beta. | Large backlogs of small files take time to compact. |
-| 33 | **Snapshot expiration now removes data files** (as of April 2026). | Previously only cleaned metadata. Now handles both metadata and data file cleanup automatically. |
+| 28 | **Nested namespace separator in URLs is `%1F`** (Unit Separator). | Not `/` or `.` — use `parent%1Fchild` in URL paths. |
+| 29 | **Compaction requires a stored credential.** | Must call the credential endpoint to store an API token for compaction to use. The new dashboard setup wizard creates this automatically. |
+| 30 | **Compaction runs up to 2 GB per hour per table** during open beta. | Large backlogs of small files take time to compact. |
+| 31 | **Snapshot expiration now removes data files** (as of April 2026). | Previously only cleaned metadata. Now handles both metadata and data file cleanup automatically. |
 
 ---
 

@@ -12,7 +12,7 @@ Give your LLM this skill and it will be able to provision infrastructure, create
 - Logpush integration (Pipelines as a native Logpush destination)
 - Batch data management with PySpark + Iceberg
 - Batch data management with PyIceberg
-- Querying with R2 SQL (JOINs, subqueries, window functions, JSON functions)
+- Querying with R2 SQL (JOINs, subqueries, UNION/INTERSECT/EXCEPT, JSON functions)
 - Full R2 SQL reference (173+ scalar functions, 33 aggregates, complex types)
 - Worker patterns for dashboards and collectors
 - Table maintenance and compaction (auto data file cleanup)
